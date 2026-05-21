@@ -106,44 +106,115 @@ func isTestFunc(name string) bool {
 }
 
 // analyzeTestFunc walks the AST of a single test function and records signals.
+// Uses a sequential statement walker so that `if err != nil` is attributed only
+// to the most-recently-called production symbol, not to all symbols seen so far.
 func analyzeTestFunc(fn *ast.FuncDecl, nameIdx map[string]int64, out map[int64]SymbolQuality) {
-	hasAssertions := false
-	calledSymbols := map[int64]bool{}
-	checksError := map[int64]bool{}
+	w := &stmtWalker{
+		nameIdx:       nameIdx,
+		calledSymbols: make(map[int64]bool),
+		checksError:   make(map[int64]bool),
+	}
+	w.walkBlock(fn.Body)
 
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		switch node := n.(type) {
-		case *ast.CallExpr:
-			// Record assertion calls (t.Error, t.Fatal, require.*, assert.*)
-			if isAssertion(node) {
-				hasAssertions = true
-			}
-			// Record which symbols are called.
-			if id, ok := calledSymbolID(node, nameIdx); ok {
-				calledSymbols[id] = true
-			}
-		case *ast.IfStmt:
-			// Look for `if err != nil` patterns and trace back to last call.
-			if isErrCheck(node) {
-				// Mark all symbols called so far as having error-path tests.
-				for id := range calledSymbols {
-					checksError[id] = true
-				}
-			}
-		}
-		return true
-	})
-
-	for id := range calledSymbols {
+	for id := range w.calledSymbols {
 		prev := out[id]
 		prev.SymbolID = id
-		if checksError[id] {
+		if w.checksError[id] {
 			prev.HasErrorTest = true
 		}
-		if !hasAssertions {
+		if !w.hasAssertions {
 			prev.NoAssertions = true
 		}
 		out[id] = prev
+	}
+}
+
+// stmtWalker walks statements sequentially, tracking the last production call
+// so that `if err != nil` checks are attributed to the correct symbol.
+type stmtWalker struct {
+	nameIdx       map[string]int64
+	calledSymbols map[int64]bool
+	checksError   map[int64]bool
+	hasAssertions bool
+	lastCalled    int64 // ID of the most-recently-seen production call
+}
+
+func (w *stmtWalker) walkBlock(block *ast.BlockStmt) {
+	if block == nil {
+		return
+	}
+	for _, stmt := range block.List {
+		w.walkStmt(stmt)
+	}
+}
+
+func (w *stmtWalker) walkStmt(stmt ast.Stmt) {
+	switch s := stmt.(type) {
+	case *ast.ExprStmt:
+		w.walkExpr(s.X)
+	case *ast.AssignStmt:
+		for _, rhs := range s.Rhs {
+			w.walkExpr(rhs)
+		}
+	case *ast.ReturnStmt:
+		for _, r := range s.Results {
+			w.walkExpr(r)
+		}
+	case *ast.IfStmt:
+		// Bug 3 fix: attribute error check only to the last called symbol,
+		// not to every symbol seen so far.
+		if isErrCheck(s) && w.lastCalled != 0 {
+			w.checksError[w.lastCalled] = true
+		}
+		w.walkBlock(s.Body)
+		if elseBlock, ok := s.Else.(*ast.BlockStmt); ok {
+			w.walkBlock(elseBlock)
+		} else if elseIf, ok := s.Else.(*ast.IfStmt); ok {
+			w.walkStmt(elseIf)
+		}
+	case *ast.BlockStmt:
+		w.walkBlock(s)
+	case *ast.ForStmt:
+		w.walkBlock(s.Body)
+	case *ast.RangeStmt:
+		w.walkBlock(s.Body)
+	case *ast.SwitchStmt:
+		w.walkBlock(s.Body)
+	case *ast.TypeSwitchStmt:
+		w.walkBlock(s.Body)
+	case *ast.SelectStmt:
+		w.walkBlock(s.Body)
+	case *ast.CaseClause:
+		for _, bodyStmt := range s.Body {
+			w.walkStmt(bodyStmt)
+		}
+	case *ast.CommClause:
+		for _, bodyStmt := range s.Body {
+			w.walkStmt(bodyStmt)
+		}
+	}
+}
+
+func (w *stmtWalker) walkExpr(expr ast.Expr) {
+	call, ok := expr.(*ast.CallExpr)
+	if !ok {
+		return
+	}
+	if isAssertion(call) {
+		w.hasAssertions = true
+	}
+	if id, ok2 := calledSymbolID(call, w.nameIdx); ok2 {
+		w.calledSymbols[id] = true
+		w.lastCalled = id
+	}
+	// Recurse into function literal arguments (t.Run subtests, gomock.Do, etc.)
+	// Save and restore lastCalled so the subtest scope doesn't bleed back.
+	for _, arg := range call.Args {
+		if lit, ok2 := arg.(*ast.FuncLit); ok2 {
+			prev := w.lastCalled
+			w.walkBlock(lit.Body)
+			w.lastCalled = prev
+		}
 	}
 }
 
@@ -183,6 +254,8 @@ func calledSymbolID(call *ast.CallExpr, nameIdx map[string]int64) (int64, bool) 
 }
 
 // isErrCheck returns true for `if err != nil { ... }` pattern.
+// Bug 3 fix: right-hand side must specifically be the identifier `nil`,
+// not just any identifier.
 func isErrCheck(stmt *ast.IfStmt) bool {
 	bin, ok := stmt.Cond.(*ast.BinaryExpr)
 	if !ok {
@@ -191,12 +264,15 @@ func isErrCheck(stmt *ast.IfStmt) bool {
 	if bin.Op.String() != "!=" {
 		return false
 	}
-	ident, ok := bin.X.(*ast.Ident)
+	lhs, ok := bin.X.(*ast.Ident)
 	if !ok {
 		return false
 	}
-	_, isNil := bin.Y.(*ast.Ident)
-	return strings.HasSuffix(ident.Name, "err") || ident.Name == "e" || isNil
+	rhs, ok := bin.Y.(*ast.Ident)
+	if !ok || rhs.Name != "nil" {
+		return false
+	}
+	return strings.HasSuffix(lhs.Name, "err") || lhs.Name == "e"
 }
 
 func findTestFiles(root string) ([]string, error) {

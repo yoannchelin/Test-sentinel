@@ -53,6 +53,26 @@ func (db *DB) FuncSymbols() ([]Symbol, error) {
 	return out, rows.Err()
 }
 
+// ImplementsEdges returns all 'implements' edges (src=concrete, dst=interface method).
+// Used to infer coverage of interface methods from their concrete implementations.
+func (db *DB) ImplementsEdges() ([]Edge, error) {
+	rows, err := db.sql.Query(`SELECT src, dst FROM edges WHERE relation='implements'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Edge
+	for rows.Next() {
+		var e Edge
+		if err := rows.Scan(&e.FromID, &e.ToID); err != nil {
+			return nil, err
+		}
+		e.Relation = "implements"
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
 // CallEdges returns all 'calls' edges.
 func (db *DB) CallEdges() ([]Edge, error) {
 	rows, err := db.sql.Query(`SELECT src, dst FROM edges WHERE relation='calls'`)

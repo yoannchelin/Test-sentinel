@@ -1,11 +1,11 @@
 package coverage
 
 import (
+	"path/filepath"
 	"strings"
 
 	"github.com/sentinel/sentinel/internal/store"
 )
-
 
 // Result holds computed coverage for a single symbol.
 type Result struct {
@@ -18,18 +18,13 @@ type Result struct {
 
 // Compute runs BFS from every test function through the call graph and returns
 // a coverage result for every func/method symbol in syms.
-// It uses blast_test_map if provided (non-nil), otherwise does its own BFS.
-func Compute(syms []store.Symbol, edges []store.Edge, blastMap map[int64]bool) []Result {
-	// Build adjacency: caller → []callee.
+// implEdges are 'implements' edges used to infer coverage of interface methods.
+// blastMap, if non-nil, skips the BFS and uses blast_test_map for indirect coverage.
+func Compute(syms []store.Symbol, edges []store.Edge, implEdges []store.Edge, blastMap map[int64]bool) []Result {
+	// Build call adjacency: caller → []callee.
 	adj := make(map[int64][]int64, len(edges))
 	for _, e := range edges {
 		adj[e.FromID] = append(adj[e.FromID], e.ToID)
-	}
-
-	// Index symbols by ID.
-	byID := make(map[int64]*store.Symbol, len(syms))
-	for i := range syms {
-		byID[syms[i].ID] = &syms[i]
 	}
 
 	// Identify test entry points: funcs in test files, language-aware.
@@ -40,38 +35,95 @@ func Compute(syms []store.Symbol, edges []store.Edge, blastMap map[int64]bool) [
 		}
 	}
 
-	// If blast_test_map is available, use it for indirect coverage, then only
-	// compute direct-test counts ourselves.
+	var results []Result
 	if blastMap != nil {
-		return computeWithBlastMap(syms, adj, testIDs, blastMap)
+		results = computeWithBlastMap(syms, adj, testIDs, blastMap)
+	} else {
+		results = computeBFS(syms, adj, testIDs)
 	}
 
-	return computeBFS(syms, adj, testIDs)
+	// Bug 1 fix: infer coverage of interface methods from concrete implementors.
+	return applyInterfaceInference(results, implEdges)
 }
 
-// isTestEntry returns true if a symbol is a test entry point.
-// Logic is language-specific.
+// isTestEntry returns true if a symbol should be used as a BFS entry point.
 func isTestEntry(s store.Symbol) bool {
 	switch s.Language {
 	case "typescript", "javascript":
-		// TS/JS test runners use: it, test, describe, beforeEach, afterEach, beforeAll, afterAll
-		// Any function in a test file is a potential entry point.
-		// We prefer to treat all funcs in test files as entries rather than
-		// guessing by name, since anonymous arrow functions are common.
-		return true
+		// Bug 2 fix: don't treat testutils/helpers as entry points.
+		// Only treat functions in actual test files (*.test.*, *.spec.*) OR
+		// named like known test-runner functions.
+		return isTSTestFile(s.Path) || isTSRunnerName(s.Name)
 	default: // go
+		// _test.go files may contain helpers (setupDB, newMock…) — only Test*/Benchmark*/Fuzz*.
 		return strings.HasPrefix(s.Name, "Test") ||
 			strings.HasPrefix(s.Name, "Benchmark") ||
 			strings.HasPrefix(s.Name, "Fuzz")
 	}
 }
 
-// computeBFS does a full BFS from every test function.
+func isTSTestFile(path string) bool {
+	base := filepath.Base(path)
+	return strings.Contains(base, ".test.") || strings.Contains(base, ".spec.")
+}
+
+func isTSRunnerName(name string) bool {
+	switch name {
+	case "it", "test", "describe", "suite",
+		"beforeEach", "afterEach", "beforeAll", "afterAll",
+		"xdescribe", "xit", "xtest", "fdescribe", "fit", "ftest":
+		return true
+	}
+	return false
+}
+
+// applyInterfaceInference marks interface methods as tested if at least one
+// of their concrete implementors is tested. Edges have src=concrete, dst=interface.
+func applyInterfaceInference(results []Result, implEdges []store.Edge) []Result {
+	if len(implEdges) == 0 {
+		return results
+	}
+
+	// implementors[interfaceMethodID] = []concreteMethodIDs
+	implementors := make(map[int64][]int64, len(implEdges))
+	for _, e := range implEdges {
+		implementors[e.ToID] = append(implementors[e.ToID], e.FromID)
+	}
+
+	// Index results for O(1) lookup.
+	byID := make(map[int64]*Result, len(results))
+	for i := range results {
+		byID[results[i].SymbolID] = &results[i]
+	}
+
+	for i := range results {
+		r := &results[i]
+		if r.IsTested {
+			continue
+		}
+		impls, ok := implementors[r.SymbolID]
+		if !ok {
+			continue
+		}
+		for _, implID := range impls {
+			if implR, ok := byID[implID]; ok && implR.IsTested {
+				r.IsTested = true
+				r.IndirectTests = implR.DirectTests + implR.IndirectTests
+				// Interface hop adds one level of indirection.
+				if implR.MinDepth > 0 {
+					r.MinDepth = implR.MinDepth + 1
+				}
+				break
+			}
+		}
+	}
+	return results
+}
+
 func computeBFS(syms []store.Symbol, adj map[int64][]int64, testIDs []int64) []Result {
-	// For each non-test func/method, track: direct test callers, min depth, indirect tests.
 	type info struct {
-		direct   map[int64]bool // test IDs that call this directly
-		indirect map[int64]bool // test IDs that reach this transitively (depth > 1)
+		direct   map[int64]bool
+		indirect map[int64]bool
 		minDepth int
 	}
 	infos := make(map[int64]*info, len(syms))
@@ -84,7 +136,6 @@ func computeBFS(syms []store.Symbol, adj map[int64][]int64, testIDs []int64) []R
 	}
 
 	for _, tid := range testIDs {
-		// BFS
 		type node struct {
 			id    int64
 			depth int
@@ -134,10 +185,7 @@ func computeBFS(syms []store.Symbol, adj map[int64][]int64, testIDs []int64) []R
 	return results
 }
 
-// computeWithBlastMap uses blast_test_map for indirect coverage but still
-// computes direct test counts via a single-hop scan.
 func computeWithBlastMap(syms []store.Symbol, adj map[int64][]int64, testIDs []int64, blastMap map[int64]bool) []Result {
-	// Count direct test callers per symbol.
 	directCount := make(map[int64]int, len(syms))
 	for _, tid := range testIDs {
 		for _, callee := range adj[tid] {
@@ -153,7 +201,7 @@ func computeWithBlastMap(syms []store.Symbol, adj map[int64][]int64, testIDs []i
 		if direct > 0 {
 			depth = 1
 		} else if inBlast {
-			depth = 2 // at least 2 hops
+			depth = 2
 		}
 		results = append(results, Result{
 			SymbolID:      s.ID,

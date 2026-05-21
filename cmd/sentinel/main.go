@@ -74,9 +74,12 @@ func runScan() {
 	blastRows, err := db.BlastMetrics()
 	mustOK(err, "load blast_metrics")
 
+	implEdges, err := db.ImplementsEdges()
+	mustOK(err, "load implements edges")
+
 	riskIdx := risk.Build(blastRows)
 
-	cov := coverage.Compute(syms, edges, blastMap)
+	cov := coverage.Compute(syms, edges, implEdges, blastMap)
 
 	qual, err := quality.Analyze(repoPath, syms)
 	mustOK(err, "quality analysis")

@@ -33,13 +33,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `Usage: sentinel <command> [flags]
-
-Commands:
-  scan      --db <path>  --repo <path>   analyse repo and write sentinel_* tables
-  report    --db <path>                  print summary report
-  findings  --db <path>  [--severity <critical|high|medium|low>]  list findings
-`)
+	fmt.Fprint(os.Stderr, "Usage: sentinel <command> [flags]\n\nCommands:\n  scan      --db <path>  --repo <path>   analyse repo and write sentinel_* tables\n  report    --db <path>                  print summary report\n  findings  --db <path>  [--severity <critical|high|medium|low>]  list findings\n")
 }
 
 func getFlag(name string) string {
@@ -112,28 +106,35 @@ func runScan() {
 	fmt.Printf("scan complete: %d symbols, %d findings\n", len(syms), len(findingRows))
 }
 
+// qualityScore returns a 0..1 quality score for a symbol.
+// 0 = completely untested; 1 = directly tested with error checks and assertions.
+// Factors:
+//   - direct test coverage (0..0.50): saturating ratio of direct_tests
+//   - error check presence   (0..0.20): HasErrorTest bonus
+//   - assertion presence     (0..0.15): !NoAssertions bonus
+//   - indirect coverage      (0..0.15): indirect_tests when no direct tests
 func qualityScore(c coverage.Result, q quality.SymbolQuality) float64 {
 	if !c.IsTested {
 		return 0
 	}
-	score := 50.0
-	if c.DirectTests > 0 {
-		score += 20
-	}
+	// Direct coverage: saturating (each additional test matters less).
+	direct := float64(c.DirectTests) / float64(c.DirectTests+1) * 0.50
+	// Error-handling test: adds meaningful coverage signal.
+	var errCheck float64
 	if q.HasErrorTest {
-		score += 20
+		errCheck = 0.20
 	}
+	// Assertion presence: tests without assertions are low-value.
+	var assertion float64
 	if !q.NoAssertions {
-		score += 10
+		assertion = 0.15
 	}
-	if c.MinDepth > 3 {
-		score -= 10
-	}
-	if score < 0 {
-		score = 0
-	}
-	if score > 100 {
-		score = 100
+	// Indirect coverage: transitively reachable from a test (weaker signal).
+	indirect := float64(c.IndirectTests) / float64(c.IndirectTests+1) * 0.15
+
+	score := direct + errCheck + assertion + indirect
+	if score > 1.0 {
+		score = 1.0
 	}
 	return score
 }
